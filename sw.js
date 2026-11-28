@@ -11,7 +11,7 @@
  * and reloads onto it, so a release still lands by itself. Bump VERSION whenever
  * any shell file changes.
  */
-var VERSION = 'todo-shell-v31';
+var VERSION = 'todo-shell-v32';
 var SHELL = ['./', 'index.html', 'app.js', 'qrcode.js', 'app.css', 'manifest.webmanifest', 'icon-192.png', 'icon-512.png'];
 
 self.addEventListener('install', function (e) {
