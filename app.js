@@ -15,12 +15,13 @@
   'use strict';
 
   var LS = {
-    api: 'todo.api', key: 'todo.key', person: 'todo.person', vocab: 'todo.vocab', sort: 'todo.sort', hideWaiting: 'todo.hideWaiting',
+    api: 'todo.api', key: 'todo.key', person: 'todo.person', vocab: 'todo.vocab', vocabAt: 'todo.vocabAt', sort: 'todo.sort', hideWaiting: 'todo.hideWaiting',
     scope: 'todo.desk.scope', view: 'todo.desk.view', folded: 'todo.desk.folded', colw: 'todo.desk.colw', colorder: 'todo.desk.colorder',
     cache: function (p) { return 'todo.cache.' + p.toLowerCase(); }
   };
   var P_FALLBACK = ['P0', 'P1', 'P2', 'P3', 'P4', 'Y-Cadence'];
   var URGENCY_ORDER = ['Today', 'Tomorrow', 'Soon', 'Later'];
+  var VOCAB_MS = 24 * 60 * 60 * 1000;   // dropdown lists: refresh once a day
   var STALE_MS = 60 * 1000;   // refresh on return to the app if older than this
   var UNDO_MS = 3000;         // how long a ticked task waits before it's sent
 
@@ -37,7 +38,8 @@
     { label: 'Urgency, priority, order', specs: [{ key: 'urgency' }, { key: 'p' }, { key: 'order' }] }
   ];
 
-  var lastLoad = 0, loading = false, current = null, editing = null;
+  var lastLoad = 0, loading = false, loadAgain = false, current = null, editing = null;
+  var addingUnder = null;     // the parent task while the edit box is adding a sub-task
   var depChoice = [];         // the edit box's "Waits on" list: [{id, thing}]
   var pendingDone = {};       // id -> timer for ticked tasks still inside the undo window
 
@@ -130,7 +132,13 @@
         clearTimeout(timer);
         if (!j.ok) throw Object.assign(new Error(j.error || 'Something went wrong.'), { code: j.code });
         return j.data;
-      }, function (e) { clearTimeout(timer); throw Object.assign(e, { code: e.code || 'network' }); });
+      }, function (e) {
+        clearTimeout(timer);
+        // A fresh error: a timed-out fetch's own error can't be given a code (it is read-only).
+        var err = new Error((e && e.message) || 'network');
+        err.code = 'network';
+        throw err;
+      });
   }
 
   function me() { return localStorage.getItem(LS.person) || ''; }
@@ -143,24 +151,90 @@
   function listPerson() { return isDesk() && deskScope() === 'all' ? '' : me(); }
   function listKey() { return listPerson() || '*everyone'; }
 
-  /** A write: sends it, renders the fresh list that comes back, reports the result. */
-  function write(action, params, okText) {
+  // ---------- changes still on their way to the Sheet ----------
+  // Writes go one at a time, in the order they were made (28 Nov 2026). Each reply's
+  // list therefore includes every earlier write; anything still queued is laid over
+  // it by withPending(), so a quick run of saves never makes a row vanish or revert.
+  var pendingOps = {}, opSeq = 0, writeChain = Promise.resolve(), writesDone = 0, failedDrafts = [];
+  /** op: {id: the task's id, kind: 'add' (temp row) | 'edit' (fields) | 'mark' (just shown as saving)}. */
+  function startOp(op) {
+    op.key = 'op' + (++opSeq);
+    pendingOps[op.key] = op;
+    deskSaving[op.id] = (deskSaving[op.id] || 0) + 1;
+    return op;
+  }
+  /** A write's answer is in. settled: keep laying it over lists until the next fresh list. */
+  function endOp(op, settled) {
+    if (!op || !pendingOps[op.key] || op.settled) return;
+    if (--deskSaving[op.id] <= 0) delete deskSaving[op.id];
+    if (settled) op.settled = true; else delete pendingOps[op.key];
+  }
+  /** A fresh list includes every answered write: stop laying those over it. */
+  function dropSettled() {
+    Object.keys(pendingOps).forEach(function (k) { if (pendingOps[k].settled) delete pendingOps[k]; });
+  }
+  /** Lay the changes still saving over a list from the server (or the saved copy). */
+  function withPending(data) {
+    if (!data) return data;
+    var live = {};
+    Object.keys(pendingOps).forEach(function (k) { if (pendingOps[k].kind === 'add') live[pendingOps[k].id] = true; });
+    var tasks = (data.tasks || []).filter(function (t) { return !t.pendingAdd || live[t.id]; });
+    var have = {};
+    tasks.forEach(function (t) { have[t.id] = t; });
+    var lp = listPerson();
+    Object.keys(pendingOps).forEach(function (k) {
+      var op = pendingOps[k];
+      if (op.kind === 'add') {
+        if (!have[op.id] && (!lp || String(op.temp.person || '').toLowerCase() === lp.toLowerCase())) { tasks.unshift(op.temp); have[op.id] = op.temp; }
+      } else if (op.kind === 'edit' && have[op.id]) Object.assign(have[op.id], op.fields);
+    });
+    // A deleted task whose answer is in leaves the list (until then it shows faded).
+    var gone = {};
+    Object.keys(pendingOps).forEach(function (k) { if (pendingOps[k].kind === 'del' && pendingOps[k].settled) gone[pendingOps[k].id] = true; });
+    if (Object.keys(gone).length) tasks = tasks.filter(function (t) { return !gone[t.id]; });
+    data.tasks = tasks;
+    return data;
+  }
+  function findTask(id) { return ((current && current.tasks) || []).filter(function (t) { return t.id === id; })[0] || null; }
+
+  /** A write: queued behind earlier ones, then renders the fresh list that comes back and reports the result. */
+  function write(action, params, okText, op) {
+    if (op) startOp(op);
     spin(true);
-    return api(action, Object.assign({ me: me() }, params)).then(function (data) {
-      deskSaving = {};   // saved: no row is waiting on the Sheet any more
-      if (listPerson() === me()) { saveList(data.list); render(data.list, false); }
-      else loadList();   // the reply is only my own tasks; fetch everyone's again
+    queuedWrites++;
+    // Who made the change and which list was showing, as at the moment it was made:
+    // switching person while writes wait in the queue must not move them to someone else.
+    var who = me(), key = listKey(), mine = listPerson() === who;
+    var run = writeChain.then(function () { return api(action, Object.assign({ me: who }, params)); });
+    writeChain = run.catch(function () { /* the next write still goes */ });
+    return run.then(function (data) {
+      writesDone++;
+      var same = listKey() === key;
+      if (mine && same) { endOp(op); saveList(data.list); render(withPending(data.list), false); }
+      else {
+        // The reply is only this person's tasks (or the list has changed): keep showing the
+        // change until a fresh list that includes it has arrived, then fetch that list.
+        endOp(op, true);
+        if (current) render(withPending(current), false);
+        loadList();
+      }
       var freed = (data.freed || '').replace(/ \([0-9a-z]{4,8}\)/g, '');   // ids mean nothing on a phone
       toast((okText || data.message) + (freed ? ' · ' + freed : ''), false);
       return data;
-    }).catch(function (e) {
+    }, function (e) {
+      endOp(op);
       toast(e.code === 'network'
         ? 'Couldn\'t reach the list. Check your connection, then refresh to see whether it saved.'
         : e.code === 'auth' ? 'This device\'s app key isn\'t accepted. Ask for a new setup link.'
           : e.message, true);
       throw e;
-    }).finally(function () { spin(false); });
+    }).finally(function () { queuedWrites--; spin(false); });
   }
+  var queuedWrites = 0;   // writes not yet answered, including ones still waiting in the queue
+  // Closing or reloading the page drops anything still waiting to be sent: say so first.
+  window.addEventListener('beforeunload', function (ev) {
+    if (queuedWrites > 0) { ev.preventDefault(); ev.returnValue = ''; }
+  });
 
   // ---------- small UI helpers ----------
   function notice(text, isError) {
@@ -187,6 +261,7 @@
     $('main').hidden = desk;
     document.body.classList.toggle('desk', isDesk());
     $('addBtn').hidden = !inList || desk;
+    if ($('clearFab')) $('clearFab').hidden = !inList || desk;
     $('sortBtn').hidden = !inList;
     $('menuBtn').hidden = !inList;
   }
@@ -208,7 +283,7 @@
   function closeQuickPick() { if (quickMenu) { quickMenu.remove(); quickMenu = null; } }
   function quickPick(ev, t, field) {
     ev.stopPropagation();
-    if (pendingDone[t.id]) return;
+    if (pendingDone[t.id] || t.pendingAdd) return;   // a new task still saving has no id yet
     var again = quickMenu && quickMenu.dataset.key === t.id + '|' + field;
     closeQuickPick();
     if (again) return;   // a second click on the same cell just closes the list
@@ -260,14 +335,16 @@
   }
   /** Delete a task (after asking). It leaves the list for good; the Sheet's log keeps a copy. */
   function deleteTask(t) {
+    if (t.pendingAdd) return;   // still saving: nothing to delete yet
     var more = [];
     var kids = t.sub && t.sub.open ? t.sub.open.length : 0;   // open ones only: done ones are already off the list
     if (kids) more.push(kids === 1 ? 'Its sub-task stays, as a normal task.' : 'Its ' + kids + ' sub-tasks stay, as normal tasks.');
     if (t.blocking && t.blocking.length) more.push('Tasks waiting on it stop waiting.');
     if (!window.confirm('Delete "' + short(t.thing) + '"?\n\nThis removes it from the list; it is not marked done.' + (more.length ? '\n' + more.join(' ') : ''))) return;
     if ($('taskDialog').open) $('taskDialog').close();
-    if (isDesk()) { deskSaving[t.id] = true; render(current, false); }
-    write('delete', { id: t.id }, 'Deleted: ' + short(t.thing)).catch(function () { deskSaving = {}; loadList(); });
+    var del = write('delete', { id: t.id }, 'Deleted: ' + short(t.thing), { id: t.id, kind: 'del' });
+    if (current) render(withPending(current), false);   // shown faded until the Sheet confirms
+    del.catch(function () { if (current) render(current, false); loadList(); });
   }
   /** Right-click a task row on the laptop: Edit or Delete. */
   function rowMenu(ev, t) {
@@ -294,10 +371,17 @@
     var params = { id: t.id };
     if (value) params[field] = value; else params.clear = field;
     var okText = (field === 'p' ? 'Priority ' : 'Urgency ') + (value || 'removed') + ': ' + short(t.thing);
+    var before = {}, fields = {};
+    before[field] = t[field] || '';
+    fields[field] = value;
     t[field] = value;   // show it straight away; the Sheet catches up in a second or two
-    if (isDesk()) deskSaving[t.id] = true;
-    render(current, false);
-    write('update', params, okText).catch(function () { deskSaving = {}; loadList(); });
+    var w = write('update', params, okText, { id: t.id, kind: 'edit', fields: fields });
+    if (current) render(withPending(current), false);
+    w.catch(function () {   // not saved: show the old value again (the small message says why)
+      var live = findTask(t.id);
+      if (live) Object.assign(live, before);
+      if (current) render(withPending(current), false);
+    });
   }
   document.addEventListener('click', closeQuickPick);
   window.addEventListener('resize', closeQuickPick);
@@ -316,8 +400,22 @@
 
   // ---------- vocabulary (the sheet's own dropdown values) ----------
   function vocab() { try { return JSON.parse(localStorage.getItem(LS.vocab)) || null; } catch (e) { return null; } }
+  var vocabInFlight = null;   // one request at a time, however many callers ask
   function loadVocab() {
-    return api('vocab').then(function (v) { localStorage.setItem(LS.vocab, JSON.stringify(v)); return v; });
+    if (vocabInFlight) return vocabInFlight;
+    vocabInFlight = api('vocab').then(function (v) {
+      vocabInFlight = null;
+      localStorage.setItem(LS.vocab, JSON.stringify(v));
+      try { localStorage.setItem(LS.vocabAt, String(Date.now())); } catch (e) { /* refetched next time */ }
+      return v;
+    }, function (e) { vocabInFlight = null; throw e; });
+    return vocabInFlight;
+  }
+  /** The dropdown lists rarely change: refresh them at most once a day (each call costs seconds). */
+  function vocabStale() {
+    var at = 0;
+    try { at = +localStorage.getItem(LS.vocabAt) || 0; } catch (e) { /* treat as stale */ }
+    return !vocab() || Date.now() - at > VOCAB_MS;
   }
   function priorities() {
     var v = vocab();
@@ -455,6 +553,7 @@
       var li = el('li', 'task' + (isWaiting(t) ? ' waiting' : '') + (item.depth ? ' sub depth-' + Math.min(item.depth, 3) : ''));
       li.dataset.id = t.id;
       if (pendingDone[t.id]) li.classList.add('pending');
+      if (deskSaving[t.id]) li.classList.add('saving-soft');
 
       var tick = el('button', 'tick');
       tick.type = 'button';
@@ -508,6 +607,8 @@
 
   // ---------- mark done (with a short undo window) ----------
   function toggleDone(t, li) {
+    if (t.pendingAdd) return;                      // still saving: nothing to tick yet
+    if (pendingDone[t.id] === 'sending') { toast('Already being marked done.', false); return; }
     if (pendingDone[t.id]) {                       // undo
       clearTimeout(pendingDone[t.id]);
       delete pendingDone[t.id];
@@ -524,6 +625,7 @@
     }
     li.classList.add('pending');
     pendingDone[t.id] = setTimeout(function () {
+      pendingDone[t.id] = 'sending';   // past the undo window: a tap now changes nothing
       li.classList.add('saving');
       var params = { id: t.id, expect: t.thing.slice(0, 40) };
       if (mode) params.subtasks = mode;
@@ -546,6 +648,7 @@
   }
 
   function openTaskDialog(t, underParent) {
+    if (t && t.pendingAdd) { toast('Still saving this task. Try again in a moment.', false); return; }
     if (!vocab()) {                  // dropdown lists not saved yet: fetch them first
       spin(true);
       loadVocab().then(function () { openTaskDialog(t, underParent); }, function () {
@@ -554,6 +657,7 @@
       return;
     }
     editing = t || null;
+    addingUnder = !t && underParent ? underParent : null;
     var v = vocab() || {};
     var people = (v.person || [me()]).filter(function (p) { return p !== '?'; });
     $('taskTitle').textContent = t ? 'Edit task' : underParent ? 'Add a sub-task to "' + short(underParent.thing) + '"' : 'Add a task';
@@ -584,6 +688,7 @@
       if (underParent.person && underParent.person.indexOf(',') === -1) fillSelect($('fPerson'), people, underParent.person);
     }
     $('addSubBtn').hidden = !t;
+    if ($('taskSaveNext')) $('taskSaveNext').hidden = !addingUnder;
     if ($('taskDelete')) $('taskDelete').hidden = !t;
     $('taskError').hidden = true;
     $('taskSave').disabled = false;
@@ -698,19 +803,75 @@
       params.id = editing.id;
       action = 'update'; okText = 'Saved: ' + short(f.thing);
     }
-    if (isDesk() && action === 'update') {
-      // Show the change straight away; the Sheet catches up in a second or two.
-      Object.keys(f).forEach(function (k) { if (params[k] !== undefined || cleared.indexOf(k) !== -1) editing[k] = f[k]; });
-      deskSaving[editing.id] = true;
+    // Show the change at once and save in the background (28 Nov 2026: the owner found
+    // waiting for the Sheet too slow). If the save fails, the edit box opens again with
+    // everything that was typed, so nothing is lost.
+    var typed = { f: f, deps: depChoice.slice(), parent: $('fParent').value, title: $('taskTitle').textContent, taskId: editing ? editing.id : '' };
+    var failText = function (e) {
+      return e.code === 'network'
+        ? 'Couldn\'t reach the list, so this may not have saved. Refresh to check before saving it again.'
+        : e.message;
+    };
+    var failed = function (e) {
+      if ($('taskDialog').open) {   // already busy with the next task: this one opens again when that box closes
+        failedDrafts.push({ typed: typed, message: failText(e) });
+        toast('Not saved: "' + short(f.thing) + '". It will open again when you close this box.', true);
+        return;
+      }
+      reopenTyped(typed, failText(e));
+    };
+    if (action === 'update') {   // phone and laptop alike since 28 Nov 2026
+      var live = findTask(editing.id) || editing, fields = {}, before = {};
+      Object.keys(f).forEach(function (k) {
+        if (params[k] !== undefined || cleared.indexOf(k) !== -1) { fields[k] = f[k]; before[k] = live[k] === undefined ? '' : live[k]; }
+      });
+      Object.assign(live, fields);
+      var w = write(action, params, okText, { id: editing.id, kind: 'edit', fields: fields });
       $('taskDialog').close();
-      render(current, false);
-      write(action, params, okText).catch(function () { deskSaving = {}; loadList(); });
+      render(withPending(current), false);
+      w.catch(function (e) {
+        var t = findTask(typed.taskId);
+        if (t) Object.assign(t, before);   // show the old values again
+        if (current) render(withPending(current), false);
+        failed(e);
+      });
       return;
     }
-    $('taskSave').disabled = true;
-    write(action, params, okText).then(function () { $('taskDialog').close(); })
-      .catch(function (e) { err.textContent = e.code === 'network' ? 'Couldn\'t reach the list. Nothing may have been saved; refresh to check.' : e.message; err.hidden = false; })
-      .finally(function () { $('taskSave').disabled = false; });
+    var parentOpen = typed.parent ? ((current && current.open) || []).filter(function (o) { return o.id === typed.parent; })[0] : null;
+    var temp = Object.assign({}, f, {
+      id: 'new-' + Date.now() + '-' + opSeq, pendingAdd: true, waiting: [], blocking: [], dependsOn: typed.deps.slice(),
+      parentOf: typed.parent ? { id: typed.parent, thing: parentOpen ? parentOpen.thing : '' } : null,
+      sub: { done: 0, total: 0, open: 0, doneList: [] }
+    });
+    var add = write(action, params, okText, { id: temp.id, kind: 'add', temp: temp });
+    $('taskDialog').close();
+    if (current) render(withPending(current), false);
+    add.catch(function (e) {
+      if (current) render(withPending(current), false);   // the unsaved row leaves the list
+      failed(e);
+    });
+  }
+
+  /** Open the edit box again with what was typed, after a background save failed. */
+  function reopenTyped(typed, message) {
+    if (typed.taskId) {
+      var t = findTask(typed.taskId);
+      if (!t) { toast('Not saved: "' + short(typed.f.thing) + '". ' + message, true); return; }
+      openTaskDialog(t);
+    } else {
+      var parent = typed.parent ? (findTask(typed.parent) || ((current && current.open) || []).filter(function (o) { return o.id === typed.parent; })[0]) : null;
+      openTaskDialog(null, parent || undefined);
+    }
+    var f = typed.f, ids = { thing: 'fThing', p: 'fP', due: 'fDue', urgency: 'fUrgency', person: 'fPerson', notes: 'fNotes',
+      category: 'fCategory', project: 'fProject', subcategory: 'fSubcategory', status: 'fStatus', time: 'fTime',
+      order: 'fOrder', roi: 'fRoi', time_to_roi: 'fTimeToRoi' };
+    Object.keys(ids).forEach(function (k) { if ($(ids[k])) $(ids[k]).value = f[k] || ''; });
+    depChoice = typed.deps.slice();
+    renderDeps();
+    $('fParent').value = typed.parent || '';
+    $('taskTitle').textContent = typed.title;
+    $('taskError').textContent = message;
+    $('taskError').hidden = false;
   }
 
   // ---------- sort dialog ----------
@@ -775,21 +936,28 @@
     if (!person) return showPicker();
     $('who').textContent = person;
     var cached = localStorage.getItem(LS.cache(listKey()));
-    if (cached && $('list').hidden && $('desk').hidden) { try { render(JSON.parse(cached), true); } catch (e) { /* ignore */ } }
-    loadVocab().catch(function () { /* the list still works; dropdowns use the saved copy */ });
-    if (loading) return;
-    loading = true; spin(true);
+    if (cached && $('list').hidden && $('desk').hidden) { try { render(withPending(JSON.parse(cached)), true); } catch (e) { /* ignore */ } }
+    if (vocabStale()) loadVocab().catch(function () { /* the list still works; dropdowns use the saved copy */ });
+    if (loading) { loadAgain = true; return; }   // one more load once this one is back
+    loading = true; loadAgain = false; spin(true);
+    var seenWrites = writesDone;
     api('list', { person: listPerson() }).then(function (data) {
+      // A write finished while this list was on its way: it is already out of date.
+      if (writesDone !== seenWrites) { loadAgain = true; return; }
+      dropSettled();
       saveList(data);
       notice('');
-      render(data, false);
+      render(withPending(data), false);
     }).catch(function (e) {
       if (e.code === 'setup') { show('setup'); return; }
       if (e.code === 'auth') { notice('This device\'s app key isn\'t accepted any more. Ask the person who set this up for a new setup link.', true); return; }
       notice(e.code === 'network'
         ? (cached ? 'No connection. Showing the last saved list; changes need a connection.' : 'No connection. Try again when you have signal.')
         : e.message, true);
-    }).then(function () { loading = false; spin(false); });
+    }).then(function () {
+      loading = false; spin(false);
+      if (loadAgain) { loadAgain = false; loadList(); }
+    });
   }
 
   function showPicker() {
@@ -1235,7 +1403,15 @@
   // When the panel closes (Save, Cancel, Escape), the list takes the full width again.
   // Watched on the "open" attribute itself: the dialog's close event did not fire reliably.
   new MutationObserver(function () {
-    if (!$('taskDialog').open) { markSelected(''); document.body.classList.remove('panel-open'); }
+    if (!$('taskDialog').open) {
+      markSelected(''); document.body.classList.remove('panel-open');
+      // A save that failed while the box was busy with the next task opens again now.
+      if (failedDrafts.length) setTimeout(function () {
+        if ($('taskDialog').open || !failedDrafts.length) return;
+        var d = failedDrafts.shift();
+        reopenTyped(d.typed, d.message);
+      }, 0);
+    }
   }).observe($('taskDialog'), { attributes: true, attributeFilter: ['open'] });
   document.addEventListener('keydown', function (ev) {
     if (ev.key === 'Escape' && isDesk() && $('taskDialog').open && $('taskDialog').classList.contains('side')) $('taskDialog').close();
@@ -1256,10 +1432,25 @@
   $('who').addEventListener('click', showPicker);
   $('refresh').addEventListener('click', function () {
     if (!$('picker').hidden && !me()) { showPicker(); return; }
+    // The refresh button also fetches the dropdown lists, so a value just added in the Sheet shows at once.
+    if (me()) loadVocab().catch(function () { /* the saved lists still work */ });
     loadList();
   });
   $('addBtn').addEventListener('click', function () { openTaskDialog(null); });
   $('taskForm').addEventListener('submit', saveTask);
+  // "Save + next": saves this sub-task in the background and opens a fresh one under the same parent.
+  if ($('taskSaveNext')) $('taskSaveNext').addEventListener('click', function (ev) {
+    if (!addingUnder) return;
+    if (!$('taskForm').reportValidity()) return;
+    // The next one goes under whatever "Part of" now says (it may have been changed).
+    var pid = $('fParent').value, was = addingUnder;
+    saveTask(ev);
+    if ($('taskDialog').open) return;   // not saved (e.g. no task text): the box says why
+    if (!pid) return;                   // "Part of" was emptied: this was a plain task, so no next sub-task
+    var parent = findTask(pid) || (was.id === pid ? was : null) ||
+      ((current && current.open) || []).filter(function (o) { return o.id === pid; })[0];
+    if (parent) openTaskDialog(null, parent);
+  });
   $('taskCancel').addEventListener('click', function () { $('taskDialog').close(); });
   $('sortBtn').addEventListener('click', openSortDialog);
   $('sortForm').addEventListener('submit', applyCustomSort);
@@ -1298,6 +1489,8 @@
     });
   });
   $('clearDoneBtn').addEventListener('click', clearDone);
+  if ($('clearFab')) $('clearFab').addEventListener('click', clearDone);
+  if ($('deskClearDone')) $('deskClearDone').addEventListener('click', clearDone);
   $('shareSetupBtn').addEventListener('click', openShareDialog);
   $('shareLinkBtn').addEventListener('click', shareSetupLink);
   $('setupForm').addEventListener('submit', function (ev) { ev.preventDefault(); pasteSetup(); });
@@ -1316,7 +1509,7 @@
   if ('serviceWorker' in navigator) {
     var hadWorker = !!navigator.serviceWorker.controller, updateWaiting = false;
     var reloadForUpdate = function () {
-      if ($('taskDialog').open || Object.keys(deskSaving).length || Object.keys(pendingDone).length) { updateWaiting = true; return; }
+      if ($('taskDialog').open || queuedWrites > 0 || Object.keys(deskSaving).length || Object.keys(pendingDone).length) { updateWaiting = true; return; }
       location.reload();
     };
     navigator.serviceWorker.addEventListener('controllerchange', function () {

@@ -100,17 +100,24 @@ main { padding: 12px 14px calc(24px + env(safe-area-inset-bottom)); max-width: 7
 .task.pending .thing { text-decoration: line-through; color: var(--muted); }
 .task .undo { display: none; margin-top: 6px; font-size: .85rem; color: var(--brand); font-weight: 600; }
 .task.pending .undo { display: block; }
+.task.saving-soft { opacity: .7; }
 .task.saving { opacity: .55; pointer-events: none; }
 
 .fab { position: fixed; right: 18px; bottom: calc(20px + env(safe-area-inset-bottom)); width: 60px; height: 60px;
   border: 0; border-radius: 30px; background: var(--brand); color: var(--brand-ink);
   box-shadow: 0 4px 14px rgba(0,0,0,.25); display: grid; place-items: center; z-index: 3; }
 .fab svg { width: 30px; height: 30px; fill: currentColor; }
+/* Clear done sits just left of the + button */
+.fab-clear { position: fixed; right: 90px; bottom: calc(28px + env(safe-area-inset-bottom)); height: 44px; padding: 0 16px;
+  border: 1px solid var(--brand); border-radius: 22px; background: var(--card); color: var(--brand); font: inherit; font-weight: 600;
+  box-shadow: 0 2px 8px rgba(0,0,0,.18); z-index: 3; }
 main { padding-bottom: calc(96px + env(safe-area-inset-bottom)); }
 
 .toast { position: fixed; left: 14px; right: 90px; bottom: calc(26px + env(safe-area-inset-bottom)); z-index: 4;
   padding: 12px 14px; border-radius: 12px; background: #16242a; color: #fff; font-size: .92rem;
   box-shadow: 0 4px 14px rgba(0,0,0,.25); }
+/* On the phone the small message sits above the Clear done and + buttons, never over them */
+body:not(.desk) .toast { right: 14px; bottom: calc(84px + env(safe-area-inset-bottom)); }
 .toast.error { background: #7a1410; }
 
 dialog { width: min(560px, calc(100vw - 24px)); max-height: calc(100vh - 40px); border: 0; border-radius: 18px;

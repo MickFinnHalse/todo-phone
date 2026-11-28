@@ -66,6 +66,8 @@
           <select id="whoPick" aria-label="Whose list"></select>
         </label>
         <button type="button" id="deskAdd" class="btn primary">+ Add</button>
+        <!-- Clear done next to Add (owner, 28 Nov 2026); the same action as in the menu -->
+        <button type="button" id="deskClearDone" class="btn">Clear done</button>
         <button type="button" id="installBtn" class="btn install" hidden title="Opens the to-do list in its own window, without the browser around it">Install as app</button>
       </div>
       <p id="gridSummary" class="summary"></p>
@@ -77,6 +79,7 @@
     </section>
   </div>
 
+  <button id="clearFab" class="fab-clear" type="button" hidden>Clear done</button>
   <button id="addBtn" class="fab" type="button" aria-label="Add a task" hidden>
     <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M19 13h-6v6h-2v-6H5v-2h6V5h2v6h6v2z"/></svg>
   </button>
@@ -91,6 +94,8 @@
         <h2 id="taskTitle">Add a task</h2>
         <button type="button" id="taskCancel" class="btn">Cancel</button>
         <button type="submit" id="taskSave" class="btn primary">Save</button>
+        <!-- Adding sub-tasks: save this one and start the next under the same parent (28 Nov 2026) -->
+        <button type="button" id="taskSaveNext" class="btn primary" hidden>Save + next</button>
       </div>
       <p id="taskError" class="form-error" hidden></p>
       <label>Task
