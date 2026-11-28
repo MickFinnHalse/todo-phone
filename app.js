@@ -38,7 +38,7 @@
     { label: 'Urgency, priority, order', specs: [{ key: 'urgency' }, { key: 'p' }, { key: 'order' }] }
   ];
 
-  var lastLoad = 0, loading = false, loadAgain = false, current = null, editing = null;
+  var lastLoad = 0, loading = false, loadAgain = false, wantFresh = false, current = null, editing = null;
   var addingUnder = null;     // the parent task while the edit box is adding a sub-task
   var depChoice = [];         // the edit box's "Waits on" list: [{id, thing}]
   var pendingDone = {};       // id -> timer for ticked tasks still inside the undo window
@@ -931,7 +931,9 @@
   }
 
   // ---------- flows ----------
-  function loadList() {
+  /** fresh: skip the server's saved list (the Refresh button), e.g. after a hand edit in the Sheet. */
+  function loadList(fresh) {
+    if (fresh === true) wantFresh = true;
     var person = me();
     if (!person) return showPicker();
     $('who').textContent = person;
@@ -940,8 +942,9 @@
     if (vocabStale()) loadVocab().catch(function () { /* the list still works; dropdowns use the saved copy */ });
     if (loading) { loadAgain = true; return; }   // one more load once this one is back
     loading = true; loadAgain = false; spin(true);
-    var seenWrites = writesDone;
-    api('list', { person: listPerson() }).then(function (data) {
+    var seenWrites = writesDone, q = { person: listPerson() };
+    if (wantFresh) { q.fresh = '1'; wantFresh = false; }
+    api('list', q).then(function (data) {
       // A write finished while this list was on its way: it is already out of date.
       if (writesDone !== seenWrites) { loadAgain = true; return; }
       dropSettled();
@@ -1434,7 +1437,7 @@
     if (!$('picker').hidden && !me()) { showPicker(); return; }
     // The refresh button also fetches the dropdown lists, so a value just added in the Sheet shows at once.
     if (me()) loadVocab().catch(function () { /* the saved lists still work */ });
-    loadList();
+    loadList(true);
   });
   $('addBtn').addEventListener('click', function () { openTaskDialog(null); });
   $('taskForm').addEventListener('submit', saveTask);
